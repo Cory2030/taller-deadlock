@@ -39,21 +39,24 @@ const VENTANAS = [
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
-async function getJSON(url, intentos = 4) {
+async function getJSON(url, intentos = 6) {
   for (let i = 1; i <= intentos; i++) {
     try {
       const r = await fetch(url, { headers: { 'User-Agent': 'deadlock-guia-es/1.0' } });
-      if (r.status === 503 || r.status === 429) {
-        const espera = parseInt(r.headers.get('retry-after') || '5', 10) * 1000;
-        log(`  ${r.status} en ${url.slice(API.length)} — espero ${espera / 1000}s`);
-        await dormir(Math.min(espera, 60000));
+      // 429 y errores temporales del servidor (500, 502, 503, 504): esperar y reintentar
+      if (r.status === 429 || (r.status >= 500 && r.status <= 504)) {
+        if (i === intentos) throw new Error(`HTTP ${r.status}`);
+        const pedida = parseInt(r.headers.get('retry-after') || '0', 10) * 1000;
+        const espera = Math.min(Math.max(pedida, 5000 * 2 ** (i - 1)), 60000);
+        log(`  ${r.status} en ${url.slice(API.length)} — espero ${espera / 1000}s (intento ${i}/${intentos})`);
+        await dormir(espera);
         continue;
       }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return await r.json();
     } catch (e) {
       if (i === intentos) throw new Error(`${url}: ${e.message}`);
-      await dormir(1500 * i);
+      await dormir(Math.min(5000 * 2 ** (i - 1), 60000));
     }
   }
 }
@@ -347,23 +350,30 @@ async function main() {
   // ---------- 6. Sinergias y counters (14 días, todos los rangos) ----------
   log('Sinergias y counters…');
   const desde14 = AHORA - 14 * DIA;
-  const sin = await getJSON(`${API}/v1/analytics/hero-synergy-stats?min_unix_timestamp=${desde14}&min_matches=30`);
-  await dormir(350);
-  const sinLinea = await getJSON(`${API}/v1/analytics/hero-synergy-stats?min_unix_timestamp=${desde14}&min_matches=20&same_lane_filter=true`);
-  await dormir(350);
-  const ctr = await getJSON(`${API}/v1/analytics/hero-counter-stats?min_unix_timestamp=${desde14}&min_matches=30`);
-  await dormir(350);
-  const ctrLinea = await getJSON(`${API}/v1/analytics/hero-counter-stats?min_unix_timestamp=${desde14}&min_matches=20&same_lane_filter=true`);
-  const sinergias = {
-    generado: version.generado, desde: desde14,
-    parejas: sin.filter((r) => heroPorId[r.hero_id1] && heroPorId[r.hero_id2]).map((r) => ({ a: r.hero_id1, b: r.hero_id2, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
-    parejas_linea: sinLinea.filter((r) => heroPorId[r.hero_id1] && heroPorId[r.hero_id2]).map((r) => ({ a: r.hero_id1, b: r.hero_id2, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
-    counters: ctr.filter((r) => heroPorId[r.hero_id] && heroPorId[r.enemy_hero_id]).map((r) => ({ h: r.hero_id, e: r.enemy_hero_id, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
-    counters_linea: ctrLinea.filter((r) => heroPorId[r.hero_id] && heroPorId[r.enemy_hero_id]).map((r) => ({ h: r.hero_id, e: r.enemy_hero_id, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
-  };
-  // Si el filtro de línea de la API no filtra nada (misma respuesta que la general), no fingimos datos de línea
-  if (JSON.stringify(sinergias.parejas_linea) === JSON.stringify(sinergias.parejas)) { sinergias.parejas_linea = []; log('  aviso: same_lane_filter no cambia las sinergias; se omiten las parejas de línea'); }
-  if (JSON.stringify(sinergias.counters_linea) === JSON.stringify(sinergias.counters)) { sinergias.counters_linea = []; }
+  // Si la API falla aquí (por ejemplo HTTP 504), se conservan las sinergias del día anterior en vez de abortar todo
+  let sinergias = null;
+  try {
+    const sin = await getJSON(`${API}/v1/analytics/hero-synergy-stats?min_unix_timestamp=${desde14}&min_matches=30`);
+    await dormir(350);
+    const sinLinea = await getJSON(`${API}/v1/analytics/hero-synergy-stats?min_unix_timestamp=${desde14}&min_matches=20&same_lane_filter=true`);
+    await dormir(350);
+    const ctr = await getJSON(`${API}/v1/analytics/hero-counter-stats?min_unix_timestamp=${desde14}&min_matches=30`);
+    await dormir(350);
+    const ctrLinea = await getJSON(`${API}/v1/analytics/hero-counter-stats?min_unix_timestamp=${desde14}&min_matches=20&same_lane_filter=true`);
+    sinergias = {
+      generado: version.generado, desde: desde14,
+      parejas: sin.filter((r) => heroPorId[r.hero_id1] && heroPorId[r.hero_id2]).map((r) => ({ a: r.hero_id1, b: r.hero_id2, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
+      parejas_linea: sinLinea.filter((r) => heroPorId[r.hero_id1] && heroPorId[r.hero_id2]).map((r) => ({ a: r.hero_id1, b: r.hero_id2, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
+      counters: ctr.filter((r) => heroPorId[r.hero_id] && heroPorId[r.enemy_hero_id]).map((r) => ({ h: r.hero_id, e: r.enemy_hero_id, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
+      counters_linea: ctrLinea.filter((r) => heroPorId[r.hero_id] && heroPorId[r.enemy_hero_id]).map((r) => ({ h: r.hero_id, e: r.enemy_hero_id, wr: pct(r.wins, r.matches_played), n: r.matches_played })),
+    };
+    // Si el filtro de línea de la API no filtra nada (misma respuesta que la general), no fingimos datos de línea
+    if (JSON.stringify(sinergias.parejas_linea) === JSON.stringify(sinergias.parejas)) { sinergias.parejas_linea = []; log('  aviso: same_lane_filter no cambia las sinergias; se omiten las parejas de línea'); }
+    if (JSON.stringify(sinergias.counters_linea) === JSON.stringify(sinergias.counters)) { sinergias.counters_linea = []; }
+  } catch (e) {
+    if (!fs.existsSync(path.join(DATA, 'sinergias.json'))) throw e;
+    log('  aviso: sinergias y counters fallidos, se conservan los del día anterior:', e.message);
+  }
 
   // ---------- 6b. Habilidades: qué se maxea primero y orden más jugado (7 días, Oracle+) ----------
   log('Estadísticas de habilidades…');
@@ -473,7 +483,7 @@ async function main() {
   guardar('objetos.json', objetos);
   guardar('rangos.json', rangos);
   guardar('stats.json', stats);
-  guardar('sinergias.json', sinergias);
+  if (sinergias) guardar('sinergias.json', sinergias);
   guardar('objetos_stats.json', objetos_stats);
   guardar('habilidades_stats.json', habStats);
   // Cuándo se compra cada objeto con cada héroe (minuto medio y almas acumuladas en ese minuto)
